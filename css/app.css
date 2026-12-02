@@ -300,3 +300,11 @@ details summary { cursor: pointer; color: var(--accent); font-weight: 600; margi
 .day-sub b { color: var(--text); }
 .day-subline { font-size: 13px; color: var(--muted); margin-top: 6px; }
 .backbtn { margin: 0 0 -4px -10px; }
+
+/* Version 1.2: Doppelte */
+.match { margin-top: 8px; padding: 8px 10px; border-radius: 10px; background: var(--accent-soft); font-size: 13px; }
+.dup { margin: 10px 0; }
+.dup-row { display: flex; gap: 10px; align-items: center; padding: 6px 0; }
+.dup-row + .dup-row { border-top: 1px solid var(--line); }
+.dup-row .chip { min-width: 70px; justify-content: center; }
+.dup-main { flex: 1; min-width: 0; font-size: 15px; }

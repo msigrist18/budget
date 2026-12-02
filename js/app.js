@@ -12,12 +12,12 @@ import {
 } from './format.js';
 import { brandOf, merchantKey, cleanMerchant } from './merchants.js';
 import { parseLukb } from './lukb.js';
-import { prepareImport } from './matching.js';
+import { prepareImport, findDuplicates, findImportFor, mergeOps } from './matching.js';
 import { prepareReceipt } from './receipts.js';
 import { encryptPayload, decryptFile, inspectFile, backupFileName, deliverFile, blobToB64, b64ToBlob } from './backup.js';
 import { openIcs, openReminders } from './ics.js';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const MID_DAY = 10; // Kalender-Erinnerung Zwischenstand
 
 // ---------------------------------------------------------------- Zustand
@@ -208,6 +208,19 @@ function importHintHtml(compact = false) {
   });
 }
 
+function dupReason(d) {
+  const parts = [d.similar ? 'gleicher Anbieter' : 'anderer Name'];
+  parts.push(d.diff < 0.005 ? 'gleicher Betrag' : `Betrag ${chf(d.diff)} anders`);
+  parts.push(d.days === 0 ? 'gleicher Tag' : `${d.days} ${d.days === 1 ? 'Tag' : 'Tage'} auseinander`);
+  return parts.join(' · ');
+}
+
+function dupNotice() {
+  const n = findDuplicates(S.txs).length;
+  if (!n) return '';
+  return notice({ ico: '🔁', title: `${n} ${n === 1 ? 'Eintrag ist' : 'Einträge sind'} wohl doppelt`, text: 'Von Hand erfasst und zusätzlich im Auszug. Prüf kurz, dann zählt alles nur einmal.', actions: '<button class="btn small" data-act="dups">Prüfen</button>' });
+}
+
 function backupNotice() {
   const lb = S.settings.lastBackup;
   const lbDays = lb ? daysBetween(lb.slice(0, 10), todayISO()) : null;
@@ -233,6 +246,7 @@ let SH = null; // aktueller Sheet-Kontext
 
 function openSheet(html, ctx = {}, { full = false } = {}) {
   closeSheet(true);
+  hideToast();
   SH = { urls: [], ...ctx };
   sheetRoot.innerHTML = `<div class="sheet-overlay"><div class="sheet${full ? ' full' : ''}" role="dialog" aria-modal="true"><div class="sheet-handle"></div>${html}</div></div>`;
   document.body.style.overflow = 'hidden';
@@ -251,7 +265,12 @@ function sheetHead(title) {
   return `<div class="sheet-head"><h2>${esc(title)}</h2><button class="close" data-act="sheet-close" aria-label="Schliessen">✕</button></div>`;
 }
 
+function hideToast() {
+  $('#toast').classList.remove('show');
+}
+
 function overlay(innerHtml) {
+  hideToast();
   const box = document.createElement('div');
   box.className = 'sheet-overlay';
   box.style.zIndex = 60;
@@ -299,6 +318,22 @@ function askPassword(title, text, { confirm = false, okLabel = 'Weiter' } = {}) 
         if (pw !== form.pw2.value) { form.querySelector('[data-err]').textContent = 'Die Passwörter stimmen nicht überein.'; return; }
       }
       finish(pw);
+    });
+  });
+}
+
+// Auswahl mit mehreren Knöpfen. options: [{ key, label, kind }] -> gibt key zurück (oder null)
+function choose(title, text, options) {
+  return new Promise((resolve) => {
+    const box = overlay(`<div class="sheet"><div class="sheet-handle"></div><h2 style="margin:4px 0 8px;font-size:20px">${esc(title)}</h2><div class="muted" style="margin:0 0 14px">${text}</div>
+      <div style="display:grid;gap:10px">${options.map((o) => `<button class="btn ${o.kind || ''}" data-k="${esc(o.key)}">${esc(o.label)}</button>`).join('')}</div></div>`);
+    box.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-k]');
+      if (b || e.target === box) {
+        e.stopPropagation();
+        box.remove();
+        resolve(b ? b.dataset.k : null);
+      }
     });
   });
 }
@@ -425,6 +460,7 @@ function renderToday() {
   if (isIOS && !isStandalone()) {
     notices += notice({ ico: '📲', title: 'Auf den Homescreen legen', text: 'Sonst kann Safari deine Daten löschen, wenn du die Seite 7 Tage nicht öffnest.', actions: '<button class="btn small" data-act="help-install">So geht\'s</button>' });
   }
+  notices += dupNotice();
   notices += importHintHtml();
 
   // Alltag: ca. pro Tag
@@ -622,6 +658,7 @@ function renderTxs() {
       <button class="btn secondary" data-act="tx-new">+ Eintrag</button>
     </div>
     ${importHintHtml(true)}
+    ${dupNotice()}
     <div class="chips">
       <button class="${S.txFilter === 'alle' ? 'on' : ''}" data-act="tx-filter" data-f="alle">Alle (${all.length})</button>
       <button class="${S.txFilter === 'ohne' ? 'on' : ''}" data-act="tx-filter" data-f="ohne">Ohne Kategorie (${unc.length})</button>
@@ -867,6 +904,38 @@ async function saveTx(form) {
   } else {
     t = { ...tx, categoryId, month, note };
   }
+
+  // Neuer Handeintrag: steht er schon im Auszug?
+  if (isNew) {
+    const hit = findImportFor(t, S.txs);
+    if (hit) {
+      const i = hit.imp;
+      const k = await choose('Schon im Auszug?',
+        `<p style="margin:0 0 8px">Diese Buchung aus deinem Auszug sieht gleich aus:</p>
+         <div class="card card-pad" style="margin:0 0 8px"><b>${esc(i.merchant || i.text)}</b><br><span class="num">${chf(i.amount, { sign: true })}</span> · ${fmtDate(i.date)}</div>
+         <p class="small" style="margin:0">${esc(dupReason(hit.m))}</p>`,
+        [
+          { key: 'merge', label: 'Ist dasselbe (nicht doppelt zählen)' },
+          { key: 'keep', label: 'Nein, separat speichern', kind: 'secondary' },
+          { key: 'cancel', label: 'Abbrechen', kind: 'ghost' },
+        ]);
+      if (!k || k === 'cancel') return;
+      if (k === 'merge') {
+        const ops = mergeOps({ ...t, id: '__neu__' }, i, []).filter((o) => !(o.type === 'del' && o.key === '__neu__'));
+        for (const p of SH.pending) {
+          ops.push({ store: 'receipts', type: 'put', value: { id: uid('rc'), ownerType: 'tx', ownerId: i.id, blob: p.blob, mime: p.mime, name: p.name, size: p.blob.size, created: nowISO() } });
+        }
+        await db.batch(ops);
+        await load();
+        closeSheet();
+        render();
+        toast('Nicht doppelt gespeichert. Kategorie, Notiz und Belege sind jetzt bei der Buchung aus dem Auszug.', null, null, 5000);
+        return;
+      }
+      t.notDuplicateOf = [i.id];
+    }
+  }
+
   const ops = [{ store: 'txs', type: 'put', value: t }];
   for (const p of SH.pending) {
     ops.push({ store: 'receipts', type: 'put', value: { id: uid('rc'), ownerType: 'tx', ownerId: t.id, blob: p.blob, mime: p.mime, name: p.name, size: p.blob.size, created: nowISO() } });
@@ -1155,13 +1224,19 @@ async function handlePdf(file) {
 function impRow(f, i) {
   const learnable = !!merchantKey(f.merchant);
   const meta = [fmtDate(f.date), esc(f.type || '')];
-  if (f.matchManualId) meta.push('✓ mit Handeintrag abgeglichen');
-  if (f.matchInvoiceId) meta.push('✓ Rechnung bezahlt');
+  if (f.matchInvoiceId) meta.push(`✓ Rechnung «${esc(f.matchInvoiceName || '')}» bezahlt`);
   if (f.suggestSource === 'regel') meta.push('gemerkt');
   if (f.suggestSource === 'laden') meta.push('Laden erkannt');
+  let match = '';
+  if (f.matchManualId) {
+    const mi = f.matchInfo || {};
+    match = `<div class="match">🔗 Dein Handeintrag «${esc(mi.merchant || '')}» ${chf(mi.amount, { sign: true })} vom ${fmtDateShort(mi.date)}<br><span class="muted">${esc(dupReason(mi))}</span>
+      ${f.matchKind === 'ähnlich' ? `<label class="check small" style="margin:6px 0 0"><input type="checkbox" data-change="imp-merge" data-i="${i}" ${f.merge !== false ? 'checked' : ''}><span>Ist derselbe Eintrag (zählt nur einmal, Betrag aus dem Auszug gilt)</span></label>` : '<br><span class="muted">Zählt nur einmal.</span>'}</div>`;
+  }
   return `<div class="imp-row ${f.categoryId ? '' : 'need'}" data-i="${i}">
     <div class="imp-top"><span class="m">${esc(f.merchant || f.type)}</span><span class="amount ${f.amount > 0 ? 'plus' : ''}">${chf(f.amount, { sign: true })}</span></div>
     <div class="meta">${meta.join(' · ')}</div>
+    ${match}
     ${catSelect('', f.categoryId, { noneLabel: '— Kategorie wählen —', attrs: `data-change="imp-cat" data-i="${i}"` })}
     ${learnable ? `<label class="check small" style="margin:6px 2px 0"><input type="checkbox" data-change="imp-learn" data-i="${i}" ${f.learn ? 'checked' : ''}><span>Laden merken</span></label>` : ''}
   </div>`;
@@ -1186,7 +1261,7 @@ function openImport(ctx) {
       <div class="stat"><div class="k">Schon importiert</div><div class="v">${prep.duplicates}</div></div>
     </div>
     ${checkHtml}
-    ${prep.matchedManual ? notice({ ico: '🔗', kind: 'info', title: `${prep.matchedManual} ${prep.matchedManual === 1 ? 'Handeintrag' : 'Handeinträge'} abgeglichen`, text: 'Diese zählen nicht doppelt. Notizen und Belege werden übernommen.' }) : ''}
+    ${prep.matchedManual ? notice({ ico: '🔗', kind: 'info', title: `${prep.matchedManual} ${prep.matchedManual === 1 ? 'Handeintrag' : 'Handeinträge'} im Auszug gefunden`, text: 'Diese zählen nur einmal. Kategorie, Notizen und Belege werden übernommen, der Betrag aus dem Auszug gilt. Die mit 🔗 markierten Zeilen kannst du unten prüfen.' }) : ''}
     ${prep.matchedInvoices ? notice({ ico: '🧾', kind: 'info', title: `${prep.matchedInvoices} ${prep.matchedInvoices === 1 ? 'Rechnung' : 'Rechnungen'} als bezahlt erkannt` }) : ''}
     ${!fresh.length ? '<div class="empty"><div class="big">👍</div>Nichts Neues. Dieser Auszug ist schon importiert.</div><button class="btn block" data-act="sheet-close">Schliessen</button>' : `
       ${need.length ? `<div class="section-title">Bitte zuordnen (${need.length})</div><p class="small muted" style="margin:0 4px 6px">Was du hier zuordnest, merkt sich die App für das nächste Mal. TWINT von Personen merkt sie sich nicht automatisch.</p><div class="list">${need.map(([f, i]) => impRow(f, i)).join('')}</div>` : ''}
@@ -1210,7 +1285,11 @@ async function confirmImport() {
       amount: f.amount, saldo: f.saldo, type: f.type, merchant: f.merchant, text: f.text, lines: f.lines,
       categoryId: f.categoryId || null, note: '', importedAt: now, month: null,
     };
-    if (f.matchManualId) {
+    if (f.matchManualId && f.merge === false) {
+      // Bewusst getrennt: nicht mehr als doppelt vorschlagen
+      const m = S.txs.find((x) => x.id === f.matchManualId);
+      if (m) ops.push({ store: 'txs', type: 'put', value: { ...m, notDuplicateOf: [...(m.notDuplicateOf || []), f.importKey, tx.id] } });
+    } else if (f.matchManualId) {
       const m = S.txs.find((x) => x.id === f.matchManualId);
       if (m) {
         tx.note = [m.note, m.merchant && m.merchant !== f.merchant ? `Eintrag: ${m.merchant}` : ''].filter(Boolean).join(' · ');
@@ -1245,6 +1324,41 @@ async function confirmImport() {
   render();
   window.scrollTo(0, 0);
   toast(`${n} Buchungen importiert.`, 'Backup erstellen', () => startBackup(), 6000);
+}
+
+// ---------------------------------------------------------------- Doppelte Einträge
+
+function openDuplicates() {
+  const dups = findDuplicates(S.txs);
+  const cbi = catById();
+  let html = sheetHead('Doppelte Einträge');
+  if (!dups.length) {
+    html += '<div class="empty"><div class="big">👍</div>Keine doppelten Einträge gefunden.</div><button class="btn block" data-act="sheet-close">Schliessen</button>';
+    openSheet(html, { kind: 'dups' });
+    return;
+  }
+  html += `<p class="small muted" style="margin:0 2px 10px">Diese Handeinträge stehen wohl zusätzlich im Kontoauszug. «Zusammenführen» behält die Buchung aus dem Auszug (der Betrag der Bank gilt) und übernimmt Kategorie, Notiz und Belege von deinem Eintrag.</p>
+    ${dups.length > 1 ? `<button class="btn block" data-act="dup-merge-all" style="margin-bottom:6px">Alle ${dups.length} zusammenführen</button>` : ''}`;
+  for (const d of dups) {
+    const m = d.manual, i = d.imp;
+    html += `<div class="card card-pad dup">
+      <div class="dup-row"><span class="chip grey">Von Hand</span><span class="dup-main">${esc(m.merchant || m.text)}<br><span class="small muted">${fmtDate(m.date)}${m.categoryId ? ' · ' + esc(catLabel(cbi[m.categoryId], cbi)) : ''}</span></span><span class="num">${chf(m.amount, { sign: true })}</span></div>
+      <div class="dup-row"><span class="chip">Auszug</span><span class="dup-main">${esc(i.merchant || i.text)}<br><span class="small muted">${fmtDate(i.date)}${i.categoryId ? ' · ' + esc(catLabel(cbi[i.categoryId], cbi)) : ''}</span></span><span class="num">${chf(i.amount, { sign: true })}</span></div>
+      <p class="small muted" style="margin:6px 0 0">${esc(dupReason(d))}</p>
+      <div class="btnrow" style="margin-bottom:0">
+        <button class="btn secondary small" data-act="dup-keep" data-m="${esc(m.id)}" data-i="${esc(i.id)}">Sind verschieden</button>
+        <button class="btn small" data-act="dup-merge" data-m="${esc(m.id)}" data-i="${esc(i.id)}">Zusammenführen</button>
+      </div>
+    </div>`;
+  }
+  openSheet(html, { kind: 'dups' }, { full: true });
+}
+
+async function mergeDuplicate(manualId, importId) {
+  const m = S.txs.find((x) => x.id === manualId);
+  const i = S.txs.find((x) => x.id === importId);
+  if (!m || !i) return;
+  await db.batch(mergeOps(m, i, S.receipts));
 }
 
 // ---------------------------------------------------------------- Lebensmittel
@@ -1557,6 +1671,21 @@ const ACTIONS = {
     for (const r of receiptsOf('invoice', i.id)) ops.push({ store: 'receipts', type: 'del', key: r.id });
     await db.batch(ops); await load(); closeSheet(); render(); toast('Gelöscht.');
   },
+  'dups': () => openDuplicates(),
+  'dup-merge': async (el) => {
+    await mergeDuplicate(el.dataset.m, el.dataset.i);
+    await load(); render(); openDuplicates(); toast('Zusammengeführt. Zählt jetzt nur noch einmal.');
+  },
+  'dup-merge-all': async () => {
+    const dups = findDuplicates(S.txs);
+    for (const d of dups) await db.batch(mergeOps(d.manual, d.imp, S.receipts));
+    await load(); render(); closeSheet(); toast(`${dups.length} Einträge zusammengeführt.`);
+  },
+  'dup-keep': async (el) => {
+    const m = S.txs.find((x) => x.id === el.dataset.m);
+    if (m) await db.put('txs', { ...m, notDuplicateOf: [...(m.notDuplicateOf || []), el.dataset.i] });
+    await load(); render(); openDuplicates();
+  },
   'cat-open': (el) => openCategory(el.dataset.id),
   'cat-new': (el) => openCategory(null, el.dataset.group),
   'cat-delete': () => deleteCategory(),
@@ -1598,6 +1727,7 @@ const CHANGES = {
     el.closest('.imp-row').classList.toggle('need', !f.categoryId);
   },
   'imp-learn': (el) => { SH.prep.fresh[Number(el.dataset.i)].learn = el.checked; },
+  'imp-merge': (el) => { SH.prep.fresh[Number(el.dataset.i)].merge = el.checked; },
   'cat-parent': (el) => {
     const gf = $('[data-groupfield]', sheetRoot);
     if (gf) gf.style.display = el.value ? 'none' : '';
@@ -1689,5 +1819,5 @@ async function init() {
   registerSW();
 }
 
-window.__budget = { S, load, render }; // für Tests
+window.__budget = { S, load, render, db }; // für Tests
 init();
